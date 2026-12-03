@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check
+        run: |
+          node --check lib/index.js
+          node --check lib/core.js
+          node --check lib/reapply.js
+          node --check lib/persona.js
+          node --check lib/effect-check.js
+          node --check client.js
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n test/install-sh-smoke.sh
+          bash -n test/install-deps-smoke.sh
+          bash -n test/install-fail-smoke.sh
+          for f in *.command; do bash -n "$f"; done
+
+      - name: Unit tests
+        run: npm test
+
+      - name: install.sh smoke test (macOS/Linux 一键安装)
+        run: bash test/install-sh-smoke.sh
+
+      - name: dependency handling smoke test
+        run: bash test/install-deps-smoke.sh
+
+      - name: pnpm failure reporting smoke test
+        run: bash test/install-fail-smoke.sh
+
+      - name: Verify release notes
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          first="$(head -n 1 release-notes.md | tr -d '\r')"
+          if [ "$first" != "# ${version}" ]; then
+            echo "release-notes.md 第一行必须是 # ${version}，现在是: ${first}"
+            exit 1
+          fi
+
+      - name: Build installable tgz and one-click zip
+        run: |
+          npm pack --pack-destination .
+          version="$(node -p "require('./package.json').version")"
+          # 一键安装包：解压后运行 install.ps1 即可，不依赖 dsh plugin 命令
+          staged="dsh-pojia-${version}-installer"
+          mkdir -p "$staged"
+          # 用 npm pack 的内容作为插件正文（去掉 package/ 顶层），再附上 install.ps1
+          tar -xzf "dsh-pojia-${version}.tgz"
+          cp -a package/. "$staged/"
+          rm -rf package
+          cp install.ps1 uninstall.ps1 install.sh uninstall.sh "$staged/"
+          # 双击即用脚本（Windows .bat / macOS .command），macOS 侧保留可执行位
+          cp "点我一键安装-Windows.bat" "点我一键卸载-Windows.bat" "点我检查是否生效-Windows.bat" "$staged/"
+          cp "点我一键安装-macOS.command" "点我一键卸载-macOS.command" "点我检查是否生效-macOS.command" "$staged/"
+          chmod +x "$staged"/*.sh "$staged"/*.command
+          zip -qr "dsh-pojia-${version}-installer.zip" "$staged"
+          ls -lh dsh-pojia-*.tgz dsh-pojia-*-installer.zip
+
+      - name: Publish GitHub Release with installable package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          tag="v${version}"
+          tgz="dsh-pojia-${version}.tgz"
+          zip="dsh-pojia-${version}-installer.zip"
+          test -s "$tgz"
+          test -s "$zip"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$tgz" "$zip" --clobber
+            echo "updated https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          else
+            args=(release create "$tag" --title "$tag" --notes-file release-notes.md "$tgz" "$zip")
+            case "$version" in
+              *beta*|*alpha*|*rc*) args+=(--prerelease) ;;
+            esac
+            gh "${args[@]}"
+            echo "published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          fi
